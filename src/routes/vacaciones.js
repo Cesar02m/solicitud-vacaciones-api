@@ -228,111 +228,102 @@ router.patch('/:id/revisar', verificarToken, soloProfesor, async (req, res) => {
     client.release();
   }
 });
+// N8N: revisar solicitud de vacaciones desde el formulario de RH
+router.post('/n8n/revisar', verificarN8n, async (req, res) => {
+  const client = await pool.connect();
 
-// N8N: registrar una nueva solicitud de vacaciones
-router.post('/n8n/solicitar', verificarN8n, async (req, res) => {
   try {
-    const { email, fecha_inicio, fecha_fin, comentarios } = req.body;
-
-    if (!email || !fecha_inicio || !fecha_fin) {
-      return res.status(400).json({
-        error: 'Faltan datos para registrar la solicitud.'
-      });
-    }
-
-    const inicio = new Date(`${fecha_inicio}T00:00:00Z`);
-    const fin = new Date(`${fecha_fin}T00:00:00Z`);
+    const { solicitud_id, decision, motivo_rechazo } = req.body;
 
     if (
-      Number.isNaN(inicio.getTime()) ||
-      Number.isNaN(fin.getTime()) ||
-      inicio.toISOString().slice(0, 10) !== fecha_inicio ||
-      fin.toISOString().slice(0, 10) !== fecha_fin ||
-      fin < inicio
+      !Number.isInteger(Number(solicitud_id)) ||
+      !['Aprobar', 'Rechazar'].includes(decision)
     ) {
       return res.status(400).json({
-        error: 'Las fechas no son válidas.'
+        error: 'ID de solicitud o decisión inválidos.'
       });
     }
 
-    const usuario = await pool.query(
-      `SELECT id FROM usuarios WHERE LOWER(email) = LOWER($1)`,
-      [email.trim()]
+    await client.query('BEGIN');
+
+    const consulta = await client.query(
+      `SELECT v.id, v.usuario_id, v.dias_solicitados,
+              v.estado, u.email
+       FROM vacaciones v
+       JOIN usuarios u ON u.id = v.usuario_id
+       WHERE v.id = $1
+       FOR UPDATE OF v`,
+      [solicitud_id]
     );
 
-    if (usuario.rows.length === 0) {
+    if (consulta.rows.length === 0) {
+      await client.query('ROLLBACK');
       return res.status(404).json({
-        error: 'No existe un alumno registrado con ese correo.'
+        error: 'No se encontró la solicitud.'
       });
     }
 
-    const dias = Math.round((fin - inicio) / 86400000) + 1;
+    const solicitud = consulta.rows[0];
 
-    const resultado = await pool.query(
-      `INSERT INTO vacaciones
-       (usuario_id, fecha_inicio, fecha_fin, dias_solicitados, comentarios)
-       VALUES ($1, $2, $3, $4, $5)
-       RETURNING id, usuario_id, fecha_inicio, fecha_fin,
-                 dias_solicitados, comentarios, estado, creado_en`,
-      [
-        usuario.rows[0].id,
-        fecha_inicio,
-        fecha_fin,
-        dias,
-        comentarios || null
-      ]
-    );
-
-    res.status(201).json({
-      mensaje: 'Solicitud registrada correctamente.',
-      solicitud: resultado.rows[0]
-    });
-  } catch (error) {
-    console.error('Error registrando solicitud desde n8n:', error.message);
-    res.status(500).json({
-      error: 'No se pudo registrar la solicitud.'
-    });
-  }
-});
-// N8N: descontar días de vacaciones mediante la API
-router.post('/n8n/descontar', verificarN8n, async (req, res) => {
-  try {
-    const { email, daysRequested } = req.body;
-
-    if (
-      !email ||
-      !Number.isInteger(daysRequested) ||
-      daysRequested <= 0
-    ) {
-      return res.status(400).json({
-        error: 'Correo o cantidad de días inválidos.'
+    if (solicitud.estado !== 'pendiente') {
+      await client.query('ROLLBACK');
+      return res.status(409).json({
+        error: 'Esta solicitud ya fue revisada.'
       });
     }
 
-    const resultado = await pool.query(
-      `UPDATE public.dias_libres
-       SET vacation_days = vacation_days - $1
-       WHERE LOWER(email) = LOWER($2)
-         AND vacation_days >= $1
-       RETURNING id, email, vacation_days, sick_days`,
-      [daysRequested, email.trim()]
-    );
+    if (decision === 'Aprobar') {
+      const descuento = await client.query(
+        `UPDATE public.dias_libres
+         SET vacation_days = vacation_days - $1
+         WHERE LOWER(email) = LOWER($2)
+           AND vacation_days >= $1
+         RETURNING vacation_days`,
+        [solicitud.dias_solicitados, solicitud.email]
+      );
 
-    if (resultado.rows.length === 0) {
-      return res.status(400).json({
-        error: 'No se encontró al alumno o no tiene suficientes días.'
-      });
+      if (descuento.rows.length === 0) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({
+          error: 'El alumno no tiene suficientes días disponibles.'
+        });
+      }
+
+      await client.query(
+        `UPDATE vacaciones
+         SET estado = 'aprobada',
+             motivo_rechazo = NULL
+         WHERE id = $1`,
+        [solicitud_id]
+      );
+    } else {
+      await client.query(
+        `UPDATE vacaciones
+         SET estado = 'rechazada',
+             motivo_rechazo = $2
+         WHERE id = $1`,
+        [solicitud_id, motivo_rechazo || 'Sin motivo especificado']
+      );
     }
+
+    await client.query('COMMIT');
 
     res.json({
-      mensaje: 'Días descontados correctamente.',
-      datos: resultado.rows[0]
+      mensaje: decision === 'Aprobar'
+        ? 'Solicitud aprobada y días descontados.'
+        : 'Solicitud rechazada.',
+      solicitud_id: Number(solicitud_id),
+      estado: decision === 'Aprobar' ? 'aprobada' : 'rechazada'
     });
+
   } catch (error) {
-    console.error('Error descontando días:', error.message);
+    await client.query('ROLLBACK');
+    console.error('Error revisando solicitud:', error.message);
     res.status(500).json({
-      error: 'No se pudieron descontar los días.'
+      error: 'No se pudo revisar la solicitud.'
     });
+  } finally {
+    client.release();
   }
 });
 
