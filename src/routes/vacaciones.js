@@ -229,6 +229,71 @@ router.patch('/:id/revisar', verificarToken, soloProfesor, async (req, res) => {
   }
 });
 
+// N8N: registrar una nueva solicitud de vacaciones
+router.post('/n8n/solicitar', verificarN8n, async (req, res) => {
+  try {
+    const { email, fecha_inicio, fecha_fin, comentarios } = req.body;
+
+    if (!email || !fecha_inicio || !fecha_fin) {
+      return res.status(400).json({
+        error: 'Faltan datos para registrar la solicitud.'
+      });
+    }
+
+    const inicio = new Date(`${fecha_inicio}T00:00:00Z`);
+    const fin = new Date(`${fecha_fin}T00:00:00Z`);
+
+    if (
+      Number.isNaN(inicio.getTime()) ||
+      Number.isNaN(fin.getTime()) ||
+      inicio.toISOString().slice(0, 10) !== fecha_inicio ||
+      fin.toISOString().slice(0, 10) !== fecha_fin ||
+      fin < inicio
+    ) {
+      return res.status(400).json({
+        error: 'Las fechas no son válidas.'
+      });
+    }
+
+    const usuario = await pool.query(
+      `SELECT id FROM usuarios WHERE LOWER(email) = LOWER($1)`,
+      [email.trim()]
+    );
+
+    if (usuario.rows.length === 0) {
+      return res.status(404).json({
+        error: 'No existe un alumno registrado con ese correo.'
+      });
+    }
+
+    const dias = Math.round((fin - inicio) / 86400000) + 1;
+
+    const resultado = await pool.query(
+      `INSERT INTO vacaciones
+       (usuario_id, fecha_inicio, fecha_fin, dias_solicitados, comentarios)
+       VALUES ($1, $2, $3, $4, $5)
+       RETURNING id, usuario_id, fecha_inicio, fecha_fin,
+                 dias_solicitados, comentarios, estado, creado_en`,
+      [
+        usuario.rows[0].id,
+        fecha_inicio,
+        fecha_fin,
+        dias,
+        comentarios || null
+      ]
+    );
+
+    res.status(201).json({
+      mensaje: 'Solicitud registrada correctamente.',
+      solicitud: resultado.rows[0]
+    });
+  } catch (error) {
+    console.error('Error registrando solicitud desde n8n:', error.message);
+    res.status(500).json({
+      error: 'No se pudo registrar la solicitud.'
+    });
+  }
+});
 // N8N: descontar días de vacaciones mediante la API
 router.post('/n8n/descontar', verificarN8n, async (req, res) => {
   try {
